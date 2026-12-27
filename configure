@@ -1,0 +1,108 @@
+#!/bin/sh
+# configure — Portable POSIX build configuration for gfxup
+set -e
+
+PREFIX="/usr/local"
+BINDIR=""
+CC="${CC:-}"
+CFLAGS="${CFLAGS:--O2 -Wall -Wextra}"
+LDFLAGS="${LDFLAGS:-}"
+
+for arg in "$@"; do
+    case "$arg" in
+        --prefix=*) PREFIX="${arg#*=}" ;;
+        --bindir=*) BINDIR="${arg#*=}" ;;
+        CC=*) CC="${arg#*=}" ;;
+        CFLAGS=*) CFLAGS="${arg#*=}" ;;
+        LDFLAGS=*) LDFLAGS="${arg#*=}" ;;
+        --help|-h)
+            cat <<EOF
+Usage: ./configure [options]
+  --prefix=DIR    Installation prefix (default: /usr/local)
+  --bindir=DIR    Binary installation directory (default: PREFIX/bin)
+  CC=COMPILER     C compiler to use
+  CFLAGS=FLAGS    Additional compiler flags
+  LDFLAGS=FLAGS   Additional linker flags
+EOF
+            exit 0
+            ;;
+        *)
+            echo "configure: unknown option: $arg" >&2
+            exit 1
+            ;;
+    esac
+done
+
+[ -n "$BINDIR" ] || BINDIR="$PREFIX/bin"
+
+# Detect C compiler
+if [ -z "$CC" ]; then
+    for cand in cc gcc clang; do
+        if command -v "$cand" >/dev/null 2>&1; then
+            CC="$cand"
+            break
+        fi
+    done
+fi
+if [ -z "$CC" ]; then
+    echo "configure: error: no C compiler found" >&2
+    exit 1
+fi
+
+# Detect OS
+UNAME_S="$(uname -s 2>/dev/null || echo unknown)"
+EXTRA_CFLAGS=""
+EXTRA_LDFLAGS=""
+
+case "$UNAME_S" in
+    Darwin)
+        if [ -d /opt/homebrew/include ]; then
+            EXTRA_CFLAGS="$EXTRA_CFLAGS -I/opt/homebrew/include"
+            EXTRA_LDFLAGS="$EXTRA_LDFLAGS -L/opt/homebrew/lib"
+        elif [ -d /usr/local/include ]; then
+            EXTRA_CFLAGS="$EXTRA_CFLAGS -I/usr/local/include"
+            EXTRA_LDFLAGS="$EXTRA_LDFLAGS -L/usr/local/lib"
+        fi
+        ;;
+    FreeBSD|OpenBSD|NetBSD)
+        if [ -d /usr/local/include ]; then
+            EXTRA_CFLAGS="$EXTRA_CFLAGS -I/usr/local/include"
+            EXTRA_LDFLAGS="$EXTRA_LDFLAGS -L/usr/local/lib"
+        fi
+        ;;
+esac
+
+# Detect SDL2 flags
+if command -v sdl2-config >/dev/null 2>&1; then
+    SDL2_CFLAGS="$(sdl2-config --cflags)"
+    SDL2_LIBS="$(sdl2-config --libs)"
+elif command -v pkg-config >/dev/null 2>&1 && pkg-config --exists sdl2; then
+    SDL2_CFLAGS="$(pkg-config --cflags sdl2)"
+    SDL2_LIBS="$(pkg-config --libs sdl2)"
+else
+    echo "configure: error: sdl2-config (or pkg-config sdl2) not found" >&2
+    echo "  Install SDL2, SDL2_net, and SDL2_ttf development packages." >&2
+    exit 1
+fi
+
+UP_CFLAGS="$CFLAGS $SDL2_CFLAGS $EXTRA_CFLAGS"
+UP_LDFLAGS="$LDFLAGS $EXTRA_LDFLAGS"
+UP_LIBS="$SDL2_LIBS -lSDL2_net -lSDL2_ttf -lm"
+
+echo "Checking C compiler... $CC"
+echo "Checking OS... $UNAME_S"
+echo "Checking SDL2... ok"
+echo "Generating Makefile (prefix=$PREFIX, bindir=$BINDIR)..."
+
+sed \
+    -e "s|@CC@|$CC|g" \
+    -e "s|@PREFIX@|$PREFIX|g" \
+    -e "s|@BINDIR@|$BINDIR|g" \
+    -e "s|@CFLAGS@|$CFLAGS|g" \
+    -e "s|@LDFLAGS@|$LDFLAGS|g" \
+    -e "s|@UP_CFLAGS@|$UP_CFLAGS|g" \
+    -e "s|@UP_LDFLAGS@|$UP_LDFLAGS|g" \
+    -e "s|@UP_LIBS@|$UP_LIBS|g" \
+    Makefile.in > Makefile
+
+echo "Configuration complete. Run 'make' and 'make install'."

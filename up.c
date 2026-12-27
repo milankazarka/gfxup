@@ -1,21 +1,9 @@
 /*
  * up.c — UDP-based SDL renderer
  *
- * Copyright (C) 2026 Milan Kazarka
- * Contact: milan.kazarka.office@gmail.com
+ * Copyright (c) 2026 Milan Kazarka <milan.kazarka.office@gmail.com>
  *
- * This program is free software: you can redistribute it and/or modify
- * it under the terms of the GNU General Public License as published by
- * the Free Software Foundation, either version 3 of the License, or
- * (at your option) any later version.
- *
- * This program is distributed in the hope that it will be useful,
- * but WITHOUT ANY WARRANTY; without even the implied warranty of
- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
- * See the GNU General Public License for more details.
- *
- * You should have received a copy of the GNU General Public License
- * along with this program. If not, see <https://www.gnu.org/licenses/>.
+ * Licensed under the MIT License. See LICENSE for details.
  */
 
  /* --------------------------------------------------------------------
@@ -105,6 +93,7 @@
 #define MAX_UDP_PACKET 65535
 #define FONT_SIZE 18
 #define MAX_COMMANDS 4096
+#define MAX_EVENTS 128
 
 /* ========================= COMMAND STRUCTS ========================= */
 
@@ -112,18 +101,32 @@ typedef struct {
     char text[512];
     int x, y;
     Uint8 r, g, b, a;
+    SDL_Texture *tex;
+    int tex_w, tex_h;
 } TextCommand;
 
 typedef struct {
     int x1, y1, x2, y2;
+    int thickness;
     Uint8 r, g, b, a;
 } LineCommand;
+
+typedef struct {
+    int x1, y1, x2, y2, x3, y3;
+    Uint8 r, g, b, a;
+} TriCommand;
 
 typedef struct {
     int x, y, w, h;
     bool filled;
     Uint8 r, g, b, a;
 } RectCommand;
+
+typedef struct {
+    int x, y, w, h, radius;
+    bool filled;
+    Uint8 r, g, b, a;
+} RRectCommand;
 
 typedef struct {
     int cx, cy, radius;
@@ -150,10 +153,29 @@ typedef struct {
 
 TextCommand text_cmds[MAX_COMMANDS]; int text_count=0;
 LineCommand line_cmds[MAX_COMMANDS]; int line_count=0;
+TriCommand tri_cmds[MAX_COMMANDS]; int tri_count=0;
 RectCommand rect_cmds[MAX_COMMANDS]; int rect_count=0;
+RRectCommand rrect_cmds[MAX_COMMANDS]; int rrect_count=0;
 CircleCommand circle_cmds[MAX_COMMANDS]; int circle_count=0;
 PixelCommand pixel_cmds[MAX_COMMANDS]; int pixel_count=0;
 ImageCommand image_cmds[MAX_COMMANDS]; int image_count=0;
+bool in_frame = false;
+char pending_screenshot[512] = {0};
+
+char event_queue[MAX_EVENTS][96];
+int event_head = 0;
+int event_count = 0;
+
+static void push_event(const char *ev) {
+    if (event_count >= MAX_EVENTS) {
+        event_head = (event_head + 1) % MAX_EVENTS;
+        event_count--;
+    }
+    int idx = (event_head + event_count) % MAX_EVENTS;
+    strncpy(event_queue[idx], ev, 95);
+    event_queue[idx][95] = '\0';
+    event_count++;
+}
 
 /* ========================= HELPERS ========================= */
 
@@ -222,9 +244,99 @@ void draw_circle_outline(SDL_Renderer *renderer,
     SDL_RenderDrawLines(renderer, points, segments + 1);
 }
 
+static void free_text_textures(void) {
+    for (int i = 0; i < text_count; i++) {
+        if (text_cmds[i].tex) {
+            SDL_DestroyTexture(text_cmds[i].tex);
+            text_cmds[i].tex = NULL;
+        }
+    }
+}
+
+static void draw_thick_line(SDL_Renderer *renderer,
+                            int x1, int y1, int x2, int y2, int thickness,
+                            Uint8 r, Uint8 g, Uint8 b, Uint8 a)
+{
+    if (thickness <= 1) {
+        SDL_SetRenderDrawColor(renderer, r, g, b, a);
+        SDL_RenderDrawLine(renderer, x1, y1, x2, y2);
+        return;
+    }
+    float dx = (float)(x2 - x1);
+    float dy = (float)(y2 - y1);
+    float len = sqrtf(dx * dx + dy * dy);
+    if (len < 0.001f) return;
+    float nx = -dy / len * ((float)thickness * 0.5f);
+    float ny =  dx / len * ((float)thickness * 0.5f);
+    SDL_Color col = { r, g, b, a };
+    SDL_Vertex v[6];
+    float px[4] = { x1 + nx, x2 + nx, x2 - nx, x1 - nx };
+    float py[4] = { y1 + ny, y2 + ny, y2 - ny, y1 - ny };
+    int idx[6] = { 0, 1, 2, 0, 2, 3 };
+    for (int i = 0; i < 6; i++) {
+        v[i].position.x = px[idx[i]];
+        v[i].position.y = py[idx[i]];
+        v[i].color = col;
+        v[i].tex_coord.x = 0;
+        v[i].tex_coord.y = 0;
+    }
+    SDL_RenderGeometry(renderer, NULL, v, 6, NULL, 0);
+}
+
+static void draw_rounded_rect_filled(SDL_Renderer *renderer,
+                                     int x, int y, int w, int h, int rad,
+                                     Uint8 r, Uint8 g, Uint8 b, Uint8 a)
+{
+    if (rad < 0) rad = 0;
+    if (rad > w / 2) rad = w / 2;
+    if (rad > h / 2) rad = h / 2;
+    SDL_SetRenderDrawColor(renderer, r, g, b, a);
+    if (rad == 0) {
+        SDL_Rect full = { x, y, w, h };
+        SDL_RenderFillRect(renderer, &full);
+        return;
+    }
+    SDL_Rect r1 = { x + rad, y, w - 2 * rad, h };
+    SDL_Rect r2 = { x, y + rad, rad, h - 2 * rad };
+    SDL_Rect r3 = { x + w - rad, y + rad, rad, h - 2 * rad };
+    SDL_RenderFillRect(renderer, &r1);
+    SDL_RenderFillRect(renderer, &r2);
+    SDL_RenderFillRect(renderer, &r3);
+
+    const int segs = 12;
+    SDL_Color col = { r, g, b, a };
+    int cxs[4] = { x + rad, x + w - rad, x + w - rad, x + rad };
+    int cys[4] = { y + rad, y + rad, y + h - rad, y + h - rad };
+    float a0s[4] = { (float)M_PI, (float)(1.5 * M_PI), 0.0f, (float)(0.5 * M_PI) };
+    SDL_Vertex verts[segs * 3];
+    for (int c = 0; c < 4; c++) {
+        for (int i = 0; i < segs; i++) {
+            float ang1 = a0s[c] + (float)i / segs * (float)(0.5 * M_PI);
+            float ang2 = a0s[c] + (float)(i + 1) / segs * (float)(0.5 * M_PI);
+            verts[i*3 + 0] = (SDL_Vertex){{(float)cxs[c], (float)cys[c]}, col, {0, 0}};
+            verts[i*3 + 1] = (SDL_Vertex){{cxs[c] + cosf(ang1) * rad, cys[c] + sinf(ang1) * rad}, col, {0, 0}};
+            verts[i*3 + 2] = (SDL_Vertex){{cxs[c] + cosf(ang2) * rad, cys[c] + sinf(ang2) * rad}, col, {0, 0}};
+        }
+        SDL_RenderGeometry(renderer, NULL, verts, segs * 3, NULL, 0);
+    }
+}
+
+static void save_screenshot(SDL_Renderer *renderer, const char *path) {
+    int out_w = 0, out_h = 0;
+    if (SDL_GetRendererOutputSize(renderer, &out_w, &out_h) != 0) return;
+    SDL_Surface *surf = SDL_CreateRGBSurfaceWithFormat(0, out_w, out_h, 32,
+                                                       SDL_PIXELFORMAT_ARGB8888);
+    if (!surf) return;
+    if (SDL_RenderReadPixels(renderer, NULL, SDL_PIXELFORMAT_ARGB8888,
+                             surf->pixels, surf->pitch) == 0) {
+        SDL_SaveBMP(surf, path);
+    }
+    SDL_FreeSurface(surf);
+}
+
 /* ========================= RENDER ========================= */
 
-void redraw(SDL_Renderer *renderer, TTF_Font *font) {
+void redraw(SDL_Renderer *renderer, TTF_Font *font, float dpi_scale) {
     SDL_SetRenderDrawColor(renderer,0,0,0,255);
     SDL_RenderClear(renderer);
 
@@ -248,11 +360,23 @@ void redraw(SDL_Renderer *renderer, TTF_Font *font) {
         SDL_RenderDrawPoint(renderer,p->x,p->y);
     }
 
+    /* --- Triangles --- */
+    for(int i=0;i<tri_count;i++){
+        TriCommand *tr=&tri_cmds[i];
+        SDL_Color col={tr->r,tr->g,tr->b,tr->a};
+        SDL_Vertex v[3]={
+            {{(float)tr->x1,(float)tr->y1},col,{0,0}},
+            {{(float)tr->x2,(float)tr->y2},col,{0,0}},
+            {{(float)tr->x3,(float)tr->y3},col,{0,0}}
+        };
+        SDL_RenderGeometry(renderer,NULL,v,3,NULL,0);
+    }
+
     /* --- Lines --- */
     for(int i=0;i<line_count;i++){
         LineCommand *l=&line_cmds[i];
-        SDL_SetRenderDrawColor(renderer,l->r,l->g,l->b,l->a);
-        SDL_RenderDrawLine(renderer,l->x1,l->y1,l->x2,l->y2);
+        draw_thick_line(renderer,l->x1,l->y1,l->x2,l->y2,l->thickness,
+                        l->r,l->g,l->b,l->a);
     }
 
     /* --- Rectangles --- */
@@ -262,6 +386,19 @@ void redraw(SDL_Renderer *renderer, TTF_Font *font) {
         SDL_SetRenderDrawColor(renderer,r->r,r->g,r->b,r->a);
         if(r->filled) SDL_RenderFillRect(renderer,&rect);
         else SDL_RenderDrawRect(renderer,&rect);
+    }
+
+    /* --- Rounded Rectangles --- */
+    for(int i=0;i<rrect_count;i++){
+        RRectCommand *rr=&rrect_cmds[i];
+        if(rr->filled)
+            draw_rounded_rect_filled(renderer,rr->x,rr->y,rr->w,rr->h,rr->radius,
+                                     rr->r,rr->g,rr->b,rr->a);
+        else {
+            SDL_Rect outline={rr->x,rr->y,rr->w,rr->h};
+            SDL_SetRenderDrawColor(renderer,rr->r,rr->g,rr->b,rr->a);
+            SDL_RenderDrawRect(renderer,&outline);
+        }
     }
 
     /* --- Circles --- */
@@ -277,18 +414,21 @@ void redraw(SDL_Renderer *renderer, TTF_Font *font) {
                                 c->r,c->g,c->b,c->a);
     }
 
-    /* --- Text --- */
+    /* --- Text (cached textures) --- */
     for(int i=0;i<text_count;i++){
         TextCommand *t=&text_cmds[i];
-        SDL_Color color={t->r,t->g,t->b,t->a};
-        SDL_Surface *surf=TTF_RenderUTF8_Blended(font,t->text,color);
-        if(!surf) continue;
-        SDL_Texture *tex=SDL_CreateTextureFromSurface(renderer,surf);
-        SDL_Rect dst={t->x,t->y,surf->w,surf->h};
-        SDL_FreeSurface(surf);
-        if(!tex) continue;
-        SDL_RenderCopy(renderer,tex,NULL,&dst);
-        SDL_DestroyTexture(tex);
+        if(!t->tex){
+            SDL_Color color={t->r,t->g,t->b,t->a};
+            SDL_Surface *surf=TTF_RenderUTF8_Blended(font,t->text,color);
+            if(!surf) continue;
+            t->tex=SDL_CreateTextureFromSurface(renderer,surf);
+            t->tex_w=surf->w;
+            t->tex_h=surf->h;
+            SDL_FreeSurface(surf);
+            if(!t->tex) continue;
+        }
+        SDL_FRect dst={(float)t->x,(float)t->y,(float)t->tex_w/dpi_scale,(float)t->tex_h/dpi_scale};
+        SDL_RenderCopyF(renderer,t->tex,NULL,&dst);
     }
 }
 
@@ -300,12 +440,33 @@ void handle_command(SDL_Renderer *renderer,const char *cmd_str){
     if(sscanf(cmd_str,"%31s%n",op,&n)!=1) return;
     const char *args=cmd_str+n;
 
+    /* --------------------- FRAME CONTROL --------------------- */
+    if(strcmp(op,"BEGIN_FRAME")==0){
+        in_frame = true;
+        return;
+    }
+    if(strcmp(op,"END_FRAME")==0){
+        in_frame = false;
+        return;
+    }
+
+    /* --------------------- SCREENSHOT --------------------- */
+    if(strcmp(op,"SCREENSHOT")==0){
+        char path[512];
+        if(sscanf(args," \"%511[^\"]\"",path)==1 || sscanf(args,"%511s",path)==1){
+            strncpy(pending_screenshot,path,sizeof(pending_screenshot)-1);
+            pending_screenshot[sizeof(pending_screenshot)-1]='\0';
+        }
+        return;
+    }
+
     /* --------------------- CLEAR --------------------- */
     if(strcmp(op,"CLEAR")==0){
         char sub[32];
         if(sscanf(args,"%31s",sub)==1){
             if(strcmp(sub,"ALL")==0){
-                text_count = line_count = rect_count = circle_count = pixel_count = 0;
+                free_text_textures();
+                text_count = line_count = tri_count = rect_count = rrect_count = circle_count = pixel_count = 0;
                 for(int i=0;i<image_count;i++){
                     if(image_cmds[i].texture)
                         SDL_DestroyTexture(image_cmds[i].texture);
@@ -313,9 +474,10 @@ void handle_command(SDL_Renderer *renderer,const char *cmd_str){
                 image_count = 0;
             }
             else if(strcmp(sub,"PRIMITIVES")==0){
-                line_count = rect_count = circle_count = pixel_count = 0;
+                line_count = tri_count = rect_count = rrect_count = circle_count = pixel_count = 0;
             }
             else if(strcmp(sub,"TEXTS")==0){
+                free_text_textures();
                 text_count = 0;
             }
             else if(strcmp(sub,"IMAGES")==0){
@@ -339,19 +501,47 @@ void handle_command(SDL_Renderer *renderer,const char *cmd_str){
             &x,&y,text,&r,&g,&b,&a)==7){
             TextCommand *t=&text_cmds[text_count++];
             strncpy(t->text,text,511);
+            t->text[511]='\0';
             t->x=x;t->y=y;t->r=r;t->g=g;t->b=b;t->a=a;
+            t->tex=NULL;t->tex_w=0;t->tex_h=0;
         }
         return;
     }
 
     /* --------------------- LINE --------------------- */
     else if(strcmp(op,"LINE")==0 && line_count<MAX_COMMANDS){
-        int x1,y1,x2,y2,r,g,b,a;
-        if(sscanf(args,"%d %d %d %d %d %d %d %d",
-            &x1,&y1,&x2,&y2,&r,&g,&b,&a)==8){
+        int x1,y1,x2,y2,r,g,b,a,thickness=1;
+        int parsed=sscanf(args,"%d %d %d %d %d %d %d %d %d",
+            &x1,&y1,&x2,&y2,&r,&g,&b,&a,&thickness);
+        if(parsed>=8){
             LineCommand *l=&line_cmds[line_count++];
             l->x1=x1;l->y1=y1;l->x2=x2;l->y2=y2;
+            l->thickness=(thickness>0)?thickness:1;
             l->r=r;l->g=g;l->b=b;l->a=a;
+        }
+        return;
+    }
+
+    /* --------------------- TRI --------------------- */
+    else if(strcmp(op,"TRI")==0 && tri_count<MAX_COMMANDS){
+        int x1,y1,x2,y2,x3,y3,r,g,b,a;
+        if(sscanf(args,"%d %d %d %d %d %d %d %d %d %d",
+            &x1,&y1,&x2,&y2,&x3,&y3,&r,&g,&b,&a)==10){
+            TriCommand *tr=&tri_cmds[tri_count++];
+            tr->x1=x1;tr->y1=y1;tr->x2=x2;tr->y2=y2;tr->x3=x3;tr->y3=y3;
+            tr->r=r;tr->g=g;tr->b=b;tr->a=a;
+        }
+        return;
+    }
+
+    /* --------------------- RRECT --------------------- */
+    else if(strcmp(op,"RRECT")==0 && rrect_count<MAX_COMMANDS){
+        int x,y,w,h,radius,filled,r,g,b,a;
+        if(sscanf(args,"%d %d %d %d %d %d %d %d %d %d",
+            &x,&y,&w,&h,&radius,&filled,&r,&g,&b,&a)==10){
+            RRectCommand *rr=&rrect_cmds[rrect_count++];
+            rr->x=x; rr->y=y; rr->w=w; rr->h=h; rr->radius=radius;
+            rr->filled=filled; rr->r=r; rr->g=g; rr->b=b; rr->a=a;
         }
         return;
     }
@@ -465,20 +655,26 @@ int main(int argc,char *argv[]){
     if(SDLNet_Init()<0) die("SDLNet_Init failed");
     if(TTF_Init()==-1) die("TTF_Init failed");
 
-    SDL_RWops *rw=SDL_RWFromConstMem(fonts_LiberationSans_Regular_ttf,
-                                     fonts_LiberationSans_Regular_ttf_len);
-    if(!rw) die("RWFromConstMem failed");
-
-    TTF_Font *font=TTF_OpenFontRW(rw,1,FONT_SIZE);
-    if(!font) die("TTF_OpenFontRW failed");
-
     SDL_Window *window=SDL_CreateWindow("up",
-                        SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,width,height,0);
+                        SDL_WINDOWPOS_CENTERED,SDL_WINDOWPOS_CENTERED,width,height,
+                        SDL_WINDOW_ALLOW_HIGHDPI);
     if(!window) die("Window failed");
 
     SDL_Renderer *renderer=SDL_CreateRenderer(window,-1,
                         SDL_RENDERER_ACCELERATED|SDL_RENDERER_PRESENTVSYNC);
     if(!renderer) die("Renderer failed");
+
+    int out_w=width, out_h=height;
+    SDL_GetRendererOutputSize(renderer,&out_w,&out_h);
+    float dpi_scale=(width>0)?((float)out_w/(float)width):1.0f;
+    if(dpi_scale<1.0f) dpi_scale=1.0f;
+
+    SDL_RWops *rw=SDL_RWFromConstMem(fonts_LiberationSans_Regular_ttf,
+                                     fonts_LiberationSans_Regular_ttf_len);
+    if(!rw) die("RWFromConstMem failed");
+
+    TTF_Font *font=TTF_OpenFontRW(rw,1,(int)lroundf(FONT_SIZE*dpi_scale));
+    if(!font) die("TTF_OpenFontRW failed");
 
     SDL_SetRenderDrawBlendMode(renderer,SDL_BLENDMODE_BLEND);
     SDL_RenderSetLogicalSize(renderer,width,height);
@@ -493,20 +689,79 @@ int main(int argc,char *argv[]){
 
     while(running){
         SDL_Event e;
-        while(SDL_PollEvent(&e)){ if(e.type==SDL_QUIT) running=false; }
+        while(SDL_PollEvent(&e)){
+            char evbuf[96];
+            if(e.type==SDL_QUIT) running=false;
+            else if(e.type==SDL_KEYDOWN && !e.key.repeat){
+                snprintf(evbuf,sizeof(evbuf),"KEY_DOWN %s",SDL_GetKeyName(e.key.keysym.sym));
+                push_event(evbuf);
+            }
+            else if(e.type==SDL_KEYUP){
+                snprintf(evbuf,sizeof(evbuf),"KEY_UP %s",SDL_GetKeyName(e.key.keysym.sym));
+                push_event(evbuf);
+            }
+            else if(e.type==SDL_MOUSEBUTTONDOWN){
+                snprintf(evbuf,sizeof(evbuf),"MOUSE_DOWN %d %d %d",e.button.button,e.button.x,e.button.y);
+                push_event(evbuf);
+            }
+            else if(e.type==SDL_MOUSEBUTTONUP){
+                snprintf(evbuf,sizeof(evbuf),"MOUSE_UP %d %d %d",e.button.button,e.button.x,e.button.y);
+                push_event(evbuf);
+            }
+            else if(e.type==SDL_MOUSEWHEEL){
+                snprintf(evbuf,sizeof(evbuf),"WHEEL %d %d",e.wheel.x,e.wheel.y);
+                push_event(evbuf);
+            }
+        }
 
         int received;
         while((received=SDLNet_UDP_Recv(sock,packet))!=0){
             if(packet->len>=MAX_UDP_PACKET) packet->len=MAX_UDP_PACKET-1;
             packet->data[packet->len]=0;
+            if(strncmp((char*)packet->data,"POLL_EVENTS",11)==0){
+                static char reply[8192];
+                size_t pos = 0;
+                if(event_count == 0){
+                    strcpy(reply,"NONE");
+                    pos = 4;
+                } else {
+                    for(int i=0;i<event_count;i++){
+                        int idx=(event_head+i)%MAX_EVENTS;
+                        size_t elen=strlen(event_queue[idx]);
+                        if(pos+elen+2>=sizeof(reply)) break;
+                        if(i>0) reply[pos++]='\n';
+                        memcpy(reply+pos,event_queue[idx],elen);
+                        pos+=elen;
+                    }
+                    reply[pos]='\0';
+                    event_head=0;
+                    event_count=0;
+                }
+                UDPpacket *outp=SDLNet_AllocPacket((int)pos+1);
+                if(outp){
+                    outp->address=packet->address;
+                    memcpy(outp->data,reply,pos);
+                    outp->len=(int)pos;
+                    SDLNet_UDP_Send(sock,-1,outp);
+                    SDLNet_FreePacket(outp);
+                }
+                continue;
+            }
             handle_command(renderer,(char*)packet->data);
         }
 
-        redraw(renderer,font);
-        SDL_RenderPresent(renderer);
+        if(!in_frame){
+            redraw(renderer,font,dpi_scale);
+            if(pending_screenshot[0]){
+                save_screenshot(renderer,pending_screenshot);
+                pending_screenshot[0]='\0';
+            }
+            SDL_RenderPresent(renderer);
+        }
         SDL_Delay(1);
     }
 
+    free_text_textures();
     for(int i=0;i<image_count;i++)
         if(image_cmds[i].texture) SDL_DestroyTexture(image_cmds[i].texture);
 

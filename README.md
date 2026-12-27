@@ -142,12 +142,59 @@ Commands can be persistent, allowing programs to update only the parts that chan
 
 ---
 
+# Build & Install
+
+gfxup uses a portable `./configure`, `make`, `make install` build system (Linux, FreeBSD, macOS).
+
+Dependencies: SDL2, SDL2_net, and SDL2_ttf development packages.
+
+```sh
+./configure
+make
+make install
+```
+
+Options:
+- `./configure --prefix=/path` — change install prefix (default `/usr/local`)
+- `make uninstall` — remove installed binaries (`up` and `gfxup-mcp`)
+- `make clean` — remove built binaries
+
+---
+
+# MCP Server
+
+`gfxup-mcp` is a zero-dependency C stdio MCP server that exposes gfxup's UDP drawing commands as MCP tools:
+- Primitives: `clear`, `draw_text`, `draw_line` (optional `thickness`), `draw_rect`, `draw_circle`, `draw_tri`, `draw_pixel`
+- Charts: `plot_line`, `plot_bar` (auto-scaled with gridlines, tick labels, and title)
+- Images / video streams: `img_begin`, `img_chunk`, `img_clear` (keep each UDP chunk under ~8 KB for macOS compatibility; e.g. 4 rows of 160px RGBA hex = 5,120 bytes)
+- Batching & raw: `send_raw`, `draw_batch` (newline-separated commands)
+
+For flicker-free multi-command updates, wrap commands between `BEGIN_FRAME` and `END_FRAME`. Text textures are cached automatically for smooth chart and dashboard rendering.
+
+Optional environment variables:
+- `GFXUP_HOST` (default `127.0.0.1`)
+- `GFXUP_PORT` (default `50000`)
+
+Example MCP client configuration:
+
+```json
+{
+  "mcpServers": {
+    "gfxup": {
+      "command": "gfxup-mcp"
+    }
+  }
+}
+```
+
+---
+
 # Example
 
 Start the renderer:
 
 ```
-./gfxup 800x480
+./up 800x480
 ```
 
 Send commands from Python:
@@ -206,9 +253,9 @@ The goal is to keep the system small, understandable, and easy to extend.
 
 # License
 
-gfxup is released under the **GNU General Public License v3 (GPLv3)**.
+gfxup is released under the **MIT License**. See [LICENSE](LICENSE) for details.
 
-See the LICENSE file for details.
+The embedded font (`font_data.h`, Liberation Sans) is licensed under the SIL Open Font License 1.1 (OFL-1.1). See [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md).
 
 ---
 
